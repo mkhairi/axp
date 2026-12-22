@@ -6,7 +6,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 
 use axp_proto::{CapabilityAnnotations, CapabilityDetail, PROTOCOL_VERSION};
 use serde::Deserialize;
@@ -33,7 +33,6 @@ struct McpDiscoveredTool {
 
 #[derive(Debug)]
 struct McpStdioTransport {
-    _child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     read_buf: Vec<u8>,
@@ -218,6 +217,8 @@ pub struct McpStdioClientProvider {
     id: String,
     tools: HashMap<String, McpDiscoveredTool>,
     pgid: Option<u32>,
+    // Apart from the transport, so `wait` does not queue behind a call in flight.
+    child: Mutex<Child>,
     transport: Mutex<McpStdioTransport>,
 }
 
@@ -233,7 +234,10 @@ impl std::fmt::Debug for McpStdioClientProvider {
 
 impl Drop for McpStdioClientProvider {
     fn drop(&mut self) {
-        if let Some(pgid) = self.pgid {
+        // A reaped server no longer reserves its group id, and `wait` already killed the group.
+        if self.child.get_mut().id().is_some()
+            && let Some(pgid) = self.pgid
+        {
             let _ = axp_sandbox::kill_process_group(pgid);
         }
     }
@@ -278,7 +282,6 @@ impl McpStdioClientProvider {
         })?;
 
         let mut transport = McpStdioTransport {
-            _child: child,
             stdin,
             stdout: BufReader::new(stdout),
             read_buf: Vec::new(),
@@ -309,8 +312,32 @@ impl McpStdioClientProvider {
             id: provider_id,
             tools,
             pgid,
+            child: Mutex::new(child),
             transport: Mutex::new(transport),
         })
+    }
+
+    /// Wait until the MCP server process exits, and return its exit status.
+    ///
+    /// The provider never reconnects, so every later tool call fails. To use this on a registered
+    /// provider, keep a second `Arc<McpStdioClientProvider>` next to the registered one.
+    ///
+    /// A call in flight does not delay this. It is cancel safe, and every caller gets the same
+    /// status. Processes left in the server's process group are killed when this observes the
+    /// exit instead of on drop.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the operating system if waiting on the process fails.
+    pub async fn wait(&self) -> std::io::Result<ExitStatus> {
+        let mut child = self.child.lock().await;
+        let running = child.id().is_some();
+        let status = child.wait().await?;
+        // Reaping releases the group id for reuse, so a kill on drop could hit another group.
+        if running && let Some(pgid) = self.pgid {
+            let _ = axp_sandbox::kill_process_group(pgid);
+        }
+        Ok(status)
     }
 }
 
@@ -717,7 +744,7 @@ while IFS= read -r line; do
           ;;
         *'"name":"hang_tool"'*)
           printf 'hang %s\n' "$id" > "$HANG_MARKER"
-          sleep 30 </dev/null >/dev/null 2>&1
+          sleep 30 </dev/null 2>/dev/null
           printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"unreachable"}]}}\n' "$id"
           ;;
       esac
@@ -1122,6 +1149,72 @@ done
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(exited, "child process {child_pid} survived Drop");
+        }
+
+        #[tokio::test]
+        async fn wait_reports_server_exit_while_a_call_is_in_flight() {
+            let paths = MockPaths::new();
+            let provider = Arc::new(
+                McpStdioClientProvider::connect("mcp_wait", "sh", paths.args())
+                    .await
+                    .expect("connect"),
+            );
+            let registered: Arc<dyn Provider> = provider.clone();
+            let ws_dir = tempfile::tempdir().expect("ws tempdir");
+
+            let ctx = make_ctx(ws_dir.path(), CancellationToken::new());
+            let call = tokio::spawn(async move {
+                registered
+                    .invoke_in_process("hang_tool", &json!({}), ctx)
+                    .await
+            });
+            for _ in 0..200 {
+                if paths.hang_marker.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(paths.hang_marker.exists(), "hang_tool never started");
+
+            tokio::time::timeout(Duration::from_millis(50), provider.wait())
+                .await
+                .expect_err("wait must not return while the server runs");
+
+            // Kill the server alone. The sleep it started keeps stdout open, so the call still waits.
+            let server_pid = provider.pgid.expect("server pid");
+            let killed = std::process::Command::new("kill")
+                .args(["-9", &server_pid.to_string()])
+                .status()
+                .expect("run kill");
+            assert!(killed.success());
+
+            let status = tokio::time::timeout(Duration::from_secs(2), provider.wait())
+                .await
+                .expect("wait must return while a call holds the transport")
+                .expect("exit status");
+            assert!(!status.success());
+            assert_eq!(provider.wait().await.expect("second wait"), status);
+
+            let call_res = tokio::time::timeout(Duration::from_secs(2), call)
+                .await
+                .expect("call in flight must fail promptly")
+                .expect("join must succeed");
+            assert!(matches!(call_res, Err(Error::JobSpawn { .. })));
+
+            let child_pid: u32 = std::fs::read_to_string(&paths.child_pid_file)
+                .expect("read child pid")
+                .trim()
+                .parse()
+                .expect("valid child pid");
+            let mut exited = false;
+            for _ in 0..200 {
+                if !pid_is_alive(child_pid) {
+                    exited = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(exited, "child process {child_pid} survived the server");
         }
 
         #[tokio::test]
