@@ -10,6 +10,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `McpStdioClientProvider::wait` in `axp-core` returns when the MCP server process exits, so an embedder can react to a dead server.
 
+### Fixed
+
+- A tool that an `McpStdioClientProvider` server reports as failed (`isError: true`) now returns the tool's own message. Before, the message began with `failed to spawn job process:`.
+
 ## [1.0.0] - Unreleased
 
 The first stable protocol release, currently in public beta as `1.0.0-beta.N`. For migration steps and Rust API changes, see [docs/UPGRADING.md](https://github.com/ml-rust/axp/blob/main/docs/UPGRADING.md).

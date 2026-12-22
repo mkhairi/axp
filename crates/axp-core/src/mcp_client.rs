@@ -448,7 +448,7 @@ impl Provider for McpStdioClientProvider {
                 } else {
                     text
                 };
-                return Err(Error::JobSpawn { reason });
+                return Err(Error::ExecutionFailed { reason });
             }
 
             let mut out = InProcessOutput::text(text);
@@ -966,7 +966,7 @@ done
         }
 
         #[tokio::test]
-        async fn duplicate_tool_names_are_rejected_and_errors_map_to_job_spawn() {
+        async fn duplicate_tool_names_are_rejected_and_call_errors_keep_their_kind() {
             let dup_script = r#"
 while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -1019,11 +1019,12 @@ done
                     make_ctx(ws_dir.path(), CancellationToken::new()),
                 )
                 .await
-                .expect_err("isError=true must map to JobSpawn");
+                .expect_err("isError=true must map to ExecutionFailed");
             assert!(
-                matches!(is_err, Error::JobSpawn { ref reason } if reason.contains("tool failed cleanly")),
+                matches!(is_err, Error::ExecutionFailed { .. }),
                 "unexpected isError: {is_err}"
             );
+            assert_eq!(is_err.to_string(), "tool failed cleanly");
         }
 
         #[tokio::test]
